@@ -67,213 +67,443 @@
 
     <div id="status" class="status">Siap. Silakan scan barcode produk.</div>
 
-    <div class="card hidden" id="productCard" style="margin:14px 0 0;background:#111c2b">
-      <strong>PRODUCT INFORMATION</strong>
-      <div class="row"><span class="muted">Produk</span><strong id="productName">-</strong></div>
-      <div class="row"><span class="muted">Barcode</span><span id="productBarcode">-</span></div>
-      <div class="row"><span class="muted">Harga satuan</span><strong id="productPrice">-</strong></div>
-      <label for="qty">Quantity</label>
-      <input id="qty" type="number" min="1" max="99" value="1">
-      <div class="row" style="align-items:center;margin-top:15px">
-        <strong>TOTAL</strong><span class="total" id="total">Rp0</span>
-      </div>
-      <button class="primary" id="confirmBtn">CONFIRM SALE</button>
-      <button class="secondary" id="cancelBtn" style="width:100%;margin-top:8px">BATAL</button>
-    </div>
+ <div class="card" id="cartCard" style="margin:14px 0 0;background:#111c2b">
+  <strong>SHOPPING CART</strong>
+  <p class="muted">Produk yang discan akan masuk ke keranjang ini.</p>
+
+  <div id="cartItems">
+    <p class="muted">Belum ada produk.</p>
+  </div>
+
+  <div class="row" style="align-items:center;margin-top:15px">
+    <strong>TOTAL BELANJA</strong>
+    <span class="total" id="grandTotal">Rp0</span>
+  </div>
+
+  <button class="primary" id="checkoutBtn" disabled>
+    CHECKOUT
+  </button>
+
+  <button class="secondary" id="clearCartBtn"
+    style="width:100%;margin-top:8px" disabled>
+    KOSONGKAN KERANJANG
+  </button>
+</div>
   </section>
   <footer>Solidarity Day · Authorized OSIS cashier use only</footer>
 </main>
 
 <script>
-  // Paste your deployed Apps Script Web App URL here.
-  const API_URL = "https://script.google.com/a/macros/sekolahbim.sch.id/s/AKfycbxFj_j1Q4BbeAhK9SoNMtvhElc3pew_5tLOsD-Y_pHDxiusdmYMEwwttYeYpnl6PPgJfA/exec";
+const API_URL = "https://script.google.com/a/macros/sekolahbim.sch.id/s/AKfycbxFj_j1Q4BbeAhK9SoNMtvhElc3pew_5tLOsD-Y_pHDxiusdmYMEwwttYeYpnl6PPgJfA/exec";
 
-  let booth = null;
-  let boothPin = "";
-  let currentProduct = null;
-  let scanner = null;
-  let scannerRunning = false;
-  let busy = false;
+let booth = null;
+let boothPin = "";
+let scanner = null;
+let scannerRunning = false;
+let busy = false;
 
-  const $ = id => document.getElementById(id);
-  const rupiah = n => "Rp" + Number(n || 0).toLocaleString("id-ID");
+let cart = {};
+let lastScanText = "";
+let lastScanAt = 0;
 
-  function api(params) {
-    return new Promise((resolve, reject) => {
-      if (!API_URL.startsWith("https://script.google.com/")) {
-        reject(new Error("URL Apps Script belum dipasang di index.html."));
+const $ = id => document.getElementById(id);
+const rupiah = n => "Rp" + Number(n || 0).toLocaleString("id-ID");
+
+function api(params) {
+  return new Promise((resolve, reject) => {
+    const callback = "sdcb_" + Date.now() + "_" +
+      Math.floor(Math.random() * 100000);
+
+    const script = document.createElement("script");
+
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("Server tidak merespons. Periksa internet."));
+    }, 20000);
+
+    function cleanup() {
+      clearTimeout(timeout);
+      delete window[callback];
+      script.remove();
+    }
+
+    window[callback] = data => {
+      cleanup();
+      resolve(data);
+    };
+
+    script.onerror = () => {
+      cleanup();
+      reject(new Error("Gagal menghubungi Apps Script."));
+    };
+
+    const query = new URLSearchParams({
+      ...params,
+      callback
+    }).toString();
+
+    script.src = API_URL + "?" + query;
+    document.body.appendChild(script);
+  });
+}
+
+function showStatus(message, type) {
+  const el = $("status");
+  el.textContent = message;
+  el.className = "status" + (type ? " " + type : "");
+}
+
+async function loadBooths() {
+  try {
+    const result = await api({ action: "booths" });
+
+    $("booth").innerHTML =
+      '<option value="">Pilih booth...</option>';
+
+    (result.booths || []).forEach(b => {
+      const opt = document.createElement("option");
+      opt.value = b.boothId;
+      opt.textContent = b.boothName;
+      $("booth").appendChild(opt);
+    });
+
+  } catch (e) {
+    $("booth").innerHTML =
+      '<option value="">Gagal memuat booth</option>';
+    showStatus(e.message, "error");
+  }
+}
+
+$("loginBtn").addEventListener("click", () => {
+  const id = $("booth").value;
+  const pin = $("pin").value.trim();
+
+  if (!id || !pin) {
+    showStatus("Pilih booth dan masukkan PIN.", "error");
+    return;
+  }
+
+  booth = {
+    boothId: id,
+    boothName: $("booth").selectedOptions[0].textContent
+  };
+
+  boothPin = pin;
+
+  $("boothLabel").textContent = booth.boothName.toUpperCase();
+  $("setupCard").classList.add("hidden");
+  $("cashierCard").classList.remove("hidden");
+
+  showStatus("Login berhasil. Silakan scan produk.");
+});
+
+$("logoutBtn").addEventListener("click", async () => {
+  await stopScanner();
+
+  booth = null;
+  boothPin = "";
+  cart = {};
+
+  renderCart();
+
+  $("pin").value = "";
+  $("cashierCard").classList.add("hidden");
+  $("setupCard").classList.remove("hidden");
+
+  showStatus("Silakan login kembali.");
+});
+
+async function startScanner() {
+  if (scannerRunning || !booth) return;
+
+  try {
+    if (!scanner) {
+      scanner = new Html5Qrcode("reader");
+    }
+
+    const config = {
+      fps: 10,
+      qrbox: { width: 260, height: 150 },
+      formatsToSupport: [
+        Html5QrcodeSupportedFormats.QR_CODE,
+        Html5QrcodeSupportedFormats.CODE_128,
+        Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.EAN_13,
+        Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.UPC_A,
+        Html5QrcodeSupportedFormats.UPC_E
+      ]
+    };
+
+    await scanner.start(
+      { facingMode: "environment" },
+      config,
+      onScanSuccess,
+      () => {}
+    );
+
+    scannerRunning = true;
+    $("startBtn").disabled = true;
+    $("stopBtn").disabled = false;
+
+    showStatus("Kamera aktif. Scan produk satu per satu.");
+
+  } catch (e) {
+    showStatus(
+      "Kamera tidak dapat dibuka. Pastikan memakai HTTPS dan izinkan akses kamera.",
+      "error"
+    );
+  }
+}
+
+async function stopScanner() {
+  if (scanner && scannerRunning) {
+    try {
+      await scanner.stop();
+    } catch (e) {}
+
+    scannerRunning = false;
+  }
+
+  $("startBtn").disabled = false;
+  $("stopBtn").disabled = true;
+}
+
+async function onScanSuccess(decodedText) {
+  if (busy) return;
+
+  busy = true;
+  await stopScanner();
+
+  showStatus("Barcode terbaca. Mencari produk...");
+
+  try {
+    const result = await api({
+      action: "lookup",
+      barcode: decodedText
+    });
+
+    if (!result.ok) {
+      throw new Error(result.message || "Produk tidak ditemukan.");
+    }
+
+    const product = result.product;
+    const key = product.barcode;
+
+    if (cart[key]) {
+      if (cart[key].qty >= 99) {
+        throw new Error("Jumlah maksimal produk adalah 99.");
+      }
+
+      cart[key].qty += 1;
+    } else {
+      cart[key] = {
+        productId: product.productId,
+        productName: product.productName,
+        barcode: product.barcode,
+        price: Number(product.price),
+        qty: 1
+      };
+    }
+
+    renderCart();
+
+    showStatus(
+      product.productName +
+      " masuk keranjang. Tekan BUKA KAMERA untuk scan berikutnya.",
+      "success"
+    );
+
+  } catch (e) {
+    showStatus(e.message, "error");
+
+  } finally {
+    busy = false;
+  }
+}
+
+function renderCart() {
+  const container = $("cartItems");
+  const items = Object.values(cart);
+
+  container.innerHTML = "";
+
+  if (items.length === 0) {
+    container.innerHTML =
+      '<p class="muted">Belum ada produk. Silakan scan barcode.</p>';
+  }
+
+  let grandTotal = 0;
+
+  items.forEach(item => {
+    const subtotal = item.price * item.qty;
+    grandTotal += subtotal;
+
+    const row = document.createElement("div");
+    row.style.cssText =
+      "border-bottom:1px solid #334155;padding:12px 0";
+
+    const name = document.createElement("strong");
+    name.textContent = item.productName;
+
+    const barcode = document.createElement("div");
+    barcode.className = "muted";
+    barcode.textContent = item.barcode;
+
+    const details = document.createElement("div");
+    details.className = "row";
+    details.style.alignItems = "center";
+
+    const price = document.createElement("span");
+    price.textContent = rupiah(item.price) + " / pcs";
+
+    const qty = document.createElement("input");
+    qty.type = "number";
+    qty.min = "1";
+    qty.max = "99";
+    qty.value = item.qty;
+    qty.style.width = "75px";
+    qty.setAttribute("aria-label", "Quantity " + item.productName);
+
+    qty.addEventListener("change", () => {
+      const value = Math.floor(Number(qty.value));
+
+      if (!Number.isFinite(value) || value < 1 || value > 99) {
+        qty.value = item.qty;
+        showStatus("Quantity harus antara 1 sampai 99.", "error");
         return;
       }
-      const callback = "sdcb_" + Date.now() + "_" + Math.floor(Math.random()*100000);
-      const script = document.createElement("script");
-      const timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error("Server tidak merespons. Periksa koneksi internet."));
-      }, 15000);
-      function cleanup() {
-        clearTimeout(timeout);
-        delete window[callback];
-        script.remove();
-      }
-      window[callback] = data => { cleanup(); resolve(data); };
-      script.onerror = () => { cleanup(); reject(new Error("Gagal menghubungi server Apps Script.")); };
-      const query = new URLSearchParams({...params, callback}).toString();
-      script.src = API_URL + (API_URL.includes("?") ? "&" : "?") + query;
-      document.body.appendChild(script);
+
+      item.qty = value;
+      renderCart();
     });
-  }
 
-  async function loadBooths() {
-    try {
-      const result = await api({action:"booths"});
-      $("booth").innerHTML = '<option value="">Pilih booth...</option>';
-      (result.booths || []).forEach(b => {
-        const opt = document.createElement("option");
-        opt.value = b.boothId;
-        opt.textContent = b.boothName;
-        $("booth").appendChild(opt);
-      });
-    } catch (e) {
-      $("booth").innerHTML = '<option value="">Gagal memuat booth</option>';
-      showStatus(e.message, "error");
-    }
-  }
+    details.append(price, qty);
 
-  function showStatus(message, type) {
-    const el = $("status");
-    el.textContent = message;
-    el.className = "status" + (type ? " " + type : "");
-  }
+    const bottom = document.createElement("div");
+    bottom.className = "row";
+    bottom.style.alignItems = "center";
 
-  $("loginBtn").addEventListener("click", async () => {
-    const id = $("booth").value;
-    const pin = $("pin").value.trim();
-    if (!id || !pin) return showStatus("Pilih booth dan masukkan PIN.", "error");
-    booth = {boothId:id, boothName:$("booth").selectedOptions[0].textContent};
-    boothPin = pin;
-    $("boothLabel").textContent = booth.boothName.toUpperCase();
-    $("setupCard").classList.add("hidden");
-    $("cashierCard").classList.remove("hidden");
-    showStatus("Login lokal berhasil. Silakan scan produk.");
+    const subtotalText = document.createElement("strong");
+    subtotalText.textContent = rupiah(subtotal);
+
+    const remove = document.createElement("button");
+    remove.className = "secondary";
+    remove.textContent = "Hapus";
+    remove.style.padding = "6px 10px";
+    remove.style.fontSize = "12px";
+
+    remove.addEventListener("click", () => {
+      delete cart[item.barcode];
+      renderCart();
+      showStatus("Produk dihapus dari keranjang.");
+    });
+
+    bottom.append(subtotalText, remove);
+
+    row.append(name, barcode, details, bottom);
+    container.appendChild(row);
   });
 
-  $("logoutBtn").addEventListener("click", async () => {
-    await stopScanner();
-    booth = null; boothPin = "";
-    $("cashierCard").classList.add("hidden");
-    $("setupCard").classList.remove("hidden");
-    clearProduct();
-  });
+  $("grandTotal").textContent = rupiah(grandTotal);
+  $("checkoutBtn").disabled = items.length === 0;
+  $("clearCartBtn").disabled = items.length === 0;
+}
 
-  async function startScanner() {
-    if (scannerRunning) return;
-    try {
-      if (!scanner) {
-        scanner = new Html5Qrcode("reader");
-      }
-      const config = {
-        fps: 10,
-        qrbox: {width: 260, height: 150},
-        formatsToSupport: [
-          Html5QrcodeSupportedFormats.QR_CODE,
-          Html5QrcodeSupportedFormats.CODE_128,
-          Html5QrcodeSupportedFormats.CODE_39,
-          Html5QrcodeSupportedFormats.EAN_13,
-          Html5QrcodeSupportedFormats.EAN_8,
-          Html5QrcodeSupportedFormats.UPC_A,
-          Html5QrcodeSupportedFormats.UPC_E
-        ]
-      };
-      await scanner.start({facingMode:"environment"}, config, onScanSuccess, () => {});
-      scannerRunning = true;
-      $("startBtn").disabled = true;
-      $("stopBtn").disabled = false;
-      showStatus("Kamera aktif. Arahkan ke barcode.");
-    } catch (e) {
-      showStatus("Kamera tidak dapat dibuka. Pastikan memakai HTTPS dan izinkan akses kamera.", "error");
+$("clearCartBtn").addEventListener("click", () => {
+  cart = {};
+  renderCart();
+  showStatus("Keranjang berhasil dikosongkan.");
+});
+
+$("checkoutBtn").addEventListener("click", async () => {
+  if (!booth || busy) return;
+
+  const items = Object.values(cart);
+
+  if (items.length === 0) return;
+
+  const grandTotal = items.reduce(
+    (sum, item) => sum + item.price * item.qty,
+    0
+  );
+
+  const confirmed = window.confirm(
+    "Konfirmasi transaksi?\n\n" +
+    "Jumlah jenis produk: " + items.length +
+    "\nTotal: " + rupiah(grandTotal)
+  );
+
+  if (!confirmed) return;
+
+  busy = true;
+  $("checkoutBtn").disabled = true;
+
+  await stopScanner();
+  showStatus("Menyimpan semua produk ke Google Sheets...");
+
+  const transactionId = (
+    crypto.randomUUID
+      ? crypto.randomUUID()
+      : "SD-" + Date.now() + "-" +
+        Math.random().toString(16).slice(2)
+  );
+
+  try {
+    const result = await api({
+      action: "sellBatch",
+      boothId: booth.boothId,
+      pin: boothPin,
+      transactionId: transactionId,
+      items: JSON.stringify(
+        items.map(item => ({
+          barcode: item.barcode,
+          qty: item.qty
+        }))
+      )
+    });
+
+    if (!result.ok) {
+      throw new Error(result.message || "Checkout gagal.");
     }
-  }
 
-  async function stopScanner() {
-    if (scanner && scannerRunning) {
-      try { await scanner.stop(); } catch(e) {}
-      scannerRunning = false;
+    if (result.duplicate) {
+      showStatus(
+        "Transaksi ini sudah tersimpan. Periksa sheet Sales.",
+        "error"
+      );
+      return;
     }
-    $("startBtn").disabled = false;
-    $("stopBtn").disabled = true;
+
+    showStatus(
+      "BERHASIL! " + result.itemCount +
+      " jenis produk tersimpan. Total " +
+      rupiah(result.grandTotal),
+      "success"
+    );
+
+    cart = {};
+    renderCart();
+
+  } catch (e) {
+    showStatus(
+      e.message +
+      " Jangan checkout ulang sebelum mengecek sheet Sales.",
+      "error"
+    );
+
+  } finally {
+    busy = false;
+    $("checkoutBtn").disabled =
+      Object.keys(cart).length === 0;
   }
+});
 
-  async function onScanSuccess(decodedText) {
-    if (busy || currentProduct) return;
-    busy = true;
-    await stopScanner();
-    showStatus("Barcode terbaca. Mencari produk...");
-    try {
-      const result = await api({action:"lookup", barcode:decodedText});
-      if (!result.ok) throw new Error(result.message || "Produk tidak ditemukan.");
-      currentProduct = result.product;
-      $("productName").textContent = currentProduct.productName;
-      $("productBarcode").textContent = currentProduct.barcode;
-      $("productPrice").textContent = rupiah(currentProduct.price);
-      $("qty").value = 1;
-      updateTotal();
-      $("productCard").classList.remove("hidden");
-      showStatus("Produk ditemukan. Periksa jumlah dan total sebelum konfirmasi.", "success");
-    } catch (e) {
-      showStatus(e.message, "error");
-    } finally {
-      busy = false;
-    }
-  }
+$("startBtn").addEventListener("click", startScanner);
+$("stopBtn").addEventListener("click", stopScanner);
 
-  function updateTotal() {
-    const qty = Math.max(1, Math.min(99, Number($("qty").value || 1)));
-    $("qty").value = qty;
-    $("total").textContent = rupiah((currentProduct ? currentProduct.price : 0) * qty);
-  }
-  $("qty").addEventListener("input", updateTotal);
-
-  function clearProduct() {
-    currentProduct = null;
-    $("productCard").classList.add("hidden");
-  }
-  $("cancelBtn").addEventListener("click", () => {
-    clearProduct();
-    showStatus("Transaksi dibatalkan. Scan produk berikutnya.");
-  });
-
-  $("confirmBtn").addEventListener("click", async () => {
-    if (!currentProduct || !booth || busy) return;
-    busy = true;
-    $("confirmBtn").disabled = true;
-    showStatus("Menyimpan transaksi...");
-    const transactionId = (crypto.randomUUID ? crypto.randomUUID() :
-      "SD-" + Date.now() + "-" + Math.random().toString(16).slice(2));
-    try {
-      const result = await api({
-        action:"sell",
-        boothId:booth.boothId,
-        pin:boothPin,
-        barcode:currentProduct.barcode,
-        qty:String($("qty").value),
-        transactionId
-      });
-      if (!result.ok) throw new Error(result.message || "Transaksi gagal.");
-      showStatus(result.duplicate ? "Transaksi ini sudah tersimpan." :
-        "Berhasil! " + result.sale.productName + " · " + result.sale.qty +
-        " pcs · " + rupiah(result.sale.total), "success");
-      clearProduct();
-    } catch (e) {
-      showStatus(e.message + " Jangan ulangi transaksi sebelum mengecek Google Sheets.", "error");
-    } finally {
-      busy = false;
-      $("confirmBtn").disabled = false;
-    }
-  });
-
-  $("startBtn").addEventListener("click", startScanner);
-  $("stopBtn").addEventListener("click", stopScanner);
-  loadBooths();
+renderCart();
+loadBooths();
 </script>
 </body>
 </html>
