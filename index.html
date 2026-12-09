@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>Solidarity Day Cashier</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root { --navy:#101827; --panel:#1c2939; --muted:#9fb0c4; --green:#15803d; --line:#334155; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:#0b1220; color:#f8fafc; font:16px/1.45 system-ui, sans-serif; }
+    main { max-width:520px; margin:0 auto; padding:20px 16px 40px; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:20px; }
+    h1 { font-size:21px; margin:0; letter-spacing:.3px; }
+    .sub { color:var(--muted); font-size:12px; }
+    .pill { border:1px solid #276749; color:#86efac; border-radius:99px; padding:5px 10px; font-size:11px; }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:16px; margin:14px 0; }
+    label { display:block; color:#cbd5e1; font-size:13px; margin:10px 0 6px; }
+    input, select { width:100%; background:#0f172a; color:white; border:1px solid #475569; border-radius:10px; padding:12px; font:inherit; }
+    button { border:0; border-radius:12px; padding:13px 16px; font:600 15px system-ui; cursor:pointer; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .primary { background:#15803d; color:white; width:100%; }
+    .secondary { background:#334155; color:white; }
+    .scanbox { background:#0f172a; border:1px dashed #64748b; border-radius:14px; padding:12px; text-align:center; }
+    #reader { width:100%; overflow:hidden; border-radius:12px; }
+    .scan-title { font-size:18px; font-weight:700; margin:4px 0; }
+    .muted { color:var(--muted); font-size:13px; }
+    .row { display:flex; justify-content:space-between; gap:12px; margin:9px 0; }
+    .total { font-size:25px; color:#86efac; font-weight:800; }
+    .hidden { display:none !important; }
+    .status { padding:11px 12px; border-radius:10px; margin:12px 0; font-size:13px; background:#263449; }
+    .error { background:#451a1a; color:#fecaca; }
+    .success { background:#12351f; color:#bbf7d0; }
+    .actions { display:grid; grid-template-columns:1fr 1fr; gap:9px; }
+    footer { color:#718096; font-size:11px; text-align:center; margin-top:22px; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>SOLIDARITY DAY</h1><div class="sub">DIGITAL CASHIER · OSIS</div></div>
+    <span class="pill">CASHIER</span>
+  </header>
+
+  <section class="card" id="setupCard">
+    <div class="scan-title">Booth Login</div>
+    <div class="muted">Pilih booth dan masukkan PIN yang diberikan koordinator.</div>
+    <label for="booth">Booth</label>
+    <select id="booth"><option value="">Memuat daftar booth...</option></select>
+    <label for="pin">PIN Booth</label>
+    <input id="pin" type="password" inputmode="numeric" placeholder="Masukkan PIN booth">
+    <button class="primary" style="margin-top:14px" id="loginBtn">MASUK</button>
+  </section>
+
+  <section class="card hidden" id="cashierCard">
+    <div class="row"><strong id="boothLabel">BOOTH</strong><button class="secondary" id="logoutBtn" style="padding:7px 10px;font-size:12px">Ganti Booth</button></div>
+    <div class="scanbox">
+      <div class="scan-title">SCAN PRODUCT</div>
+      <p class="muted">Arahkan kamera ke QR code atau barcode produk.</p>
+      <div id="reader"></div>
+      <div class="actions" style="margin-top:12px">
+        <button class="primary" id="startBtn">BUKA KAMERA</button>
+        <button class="secondary" id="stopBtn" disabled>STOP SCAN</button>
+      </div>
+    </div>
+
+    <div id="status" class="status">Siap. Silakan scan barcode produk.</div>
+
+    <div class="card hidden" id="productCard" style="margin:14px 0 0;background:#111c2b">
+      <strong>PRODUCT INFORMATION</strong>
+      <div class="row"><span class="muted">Produk</span><strong id="productName">-</strong></div>
+      <div class="row"><span class="muted">Barcode</span><span id="productBarcode">-</span></div>
+      <div class="row"><span class="muted">Harga satuan</span><strong id="productPrice">-</strong></div>
+      <label for="qty">Quantity</label>
+      <input id="qty" type="number" min="1" max="99" value="1">
+      <div class="row" style="align-items:center;margin-top:15px">
+        <strong>TOTAL</strong><span class="total" id="total">Rp0</span>
+      </div>
+      <button class="primary" id="confirmBtn">CONFIRM SALE</button>
+      <button class="secondary" id="cancelBtn" style="width:100%;margin-top:8px">BATAL</button>
+    </div>
+  </section>
+  <footer>Solidarity Day · Authorized OSIS cashier use only</footer>
+</main>
+
+<script>
+  // Paste your deployed Apps Script Web App URL here.
+  const API_URL = "PASTE_YOUR_APPS_SCRIPT_WEB_APP_URL_HERE";
+
+  let booth = null;
+  let boothPin = "";
+  let currentProduct = null;
+  let scanner = null;
+  let scannerRunning = false;
+  let busy = false;
+
+  const $ = id => document.getElementById(id);
+  const rupiah = n => "Rp" + Number(n || 0).toLocaleString("id-ID");
+
+  function api(params) {
+    return new Promise((resolve, reject) => {
+      if (!API_URL.startsWith("https://script.google.com/")) {
+        reject(new Error("URL Apps Script belum dipasang di index.html."));
+        return;
+      }
+      const callback = "sdcb_" + Date.now() + "_" + Math.floor(Math.random()*100000);
+      const script = document.createElement("script");
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error("Server tidak merespons. Periksa koneksi internet."));
+      }, 15000);
+      function cleanup() {
+        clearTimeout(timeout);
+        delete window[callback];
+        script.remove();
+      }
+      window[callback] = data => { cleanup(); resolve(data); };
+      script.onerror = () => { cleanup(); reject(new Error("Gagal menghubungi server Apps Script.")); };
+      const query = new URLSearchParams({...params, callback}).toString();
+      script.src = API_URL + (API_URL.includes("?") ? "&" : "?") + query;
+      document.body.appendChild(script);
+    });
+  }
+
+  async function loadBooths() {
+    try {
+      const result = await api({action:"booths"});
+      $("booth").innerHTML = '<option value="">Pilih booth...</option>';
+      (result.booths || []).forEach(b => {
+        const opt = document.createElement("option");
+        opt.value = b.boothId;
+        opt.textContent = b.boothName;
+        $("booth").appendChild(opt);
+      });
+    } catch (e) {
+      $("booth").innerHTML = '<option value="">Gagal memuat booth</option>';
+      showStatus(e.message, "error");
+    }
+  }
+
+  function showStatus(message, type) {
+    const el = $("status");
+    el.textContent = message;
+    el.className = "status" + (type ? " " + type : "");
+  }
+
+  $("loginBtn").addEventListener("click", async () => {
+    const id = $("booth").value;
+    const pin = $("pin").value.trim();
+    if (!id || !pin) return showStatus("Pilih booth dan masukkan PIN.", "error");
+    booth = {boothId:id, boothName:$("booth").selectedOptions[0].textContent};
+    boothPin = pin;
+    $("boothLabel").textContent = booth.boothName.toUpperCase();
+    $("setupCard").classList.add("hidden");
+    $("cashierCard").classList.remove("hidden");
+    showStatus("Login lokal berhasil. Silakan scan produk.");
+  });
+
+  $("logoutBtn").addEventListener("click", async () => {
+    await stopScanner();
+    booth = null; boothPin = "";
+    $("cashierCard").classList.add("hidden");
+    $("setupCard").classList.remove("hidden");
+    clearProduct();
+  });
+
+  async function startScanner() {
+    if (scannerRunning) return;
+    try {
+      if (!scanner) {
+        scanner = new Html5Qrcode("reader");
+      }
+      const config = {
+        fps: 10,
+        qrbox: {width: 260, height: 150},
+        formatsToSupport: [
+          Html5QrcodeSupportedFormats.QR_CODE,
+          Html5QrcodeSupportedFormats.CODE_128,
+          Html5QrcodeSupportedFormats.CODE_39,
+          Html5QrcodeSupportedFormats.EAN_13,
+          Html5QrcodeSupportedFormats.EAN_8,
+          Html5QrcodeSupportedFormats.UPC_A,
+          Html5QrcodeSupportedFormats.UPC_E
+        ]
+      };
+      await scanner.start({facingMode:"environment"}, config, onScanSuccess, () => {});
+      scannerRunning = true;
+      $("startBtn").disabled = true;
+      $("stopBtn").disabled = false;
+      showStatus("Kamera aktif. Arahkan ke barcode.");
+    } catch (e) {
+      showStatus("Kamera tidak dapat dibuka. Pastikan memakai HTTPS dan izinkan akses kamera.", "error");
+    }
+  }
+
+  async function stopScanner() {
+    if (scanner && scannerRunning) {
+      try { await scanner.stop(); } catch(e) {}
+      scannerRunning = false;
+    }
+    $("startBtn").disabled = false;
+    $("stopBtn").disabled = true;
+  }
+
+  async function onScanSuccess(decodedText) {
+    if (busy || currentProduct) return;
+    busy = true;
+    await stopScanner();
+    showStatus("Barcode terbaca. Mencari produk...");
+    try {
+      const result = await api({action:"lookup", barcode:decodedText});
+      if (!result.ok) throw new Error(result.message || "Produk tidak ditemukan.");
+      currentProduct = result.product;
+      $("productName").textContent = currentProduct.productName;
+      $("productBarcode").textContent = currentProduct.barcode;
+      $("productPrice").textContent = rupiah(currentProduct.price);
+      $("qty").value = 1;
+      updateTotal();
+      $("productCard").classList.remove("hidden");
+      showStatus("Produk ditemukan. Periksa jumlah dan total sebelum konfirmasi.", "success");
+    } catch (e) {
+      showStatus(e.message, "error");
+    } finally {
+      busy = false;
+    }
+  }
+
+  function updateTotal() {
+    const qty = Math.max(1, Math.min(99, Number($("qty").value || 1)));
+    $("qty").value = qty;
+    $("total").textContent = rupiah((currentProduct ? currentProduct.price : 0) * qty);
+  }
+  $("qty").addEventListener("input", updateTotal);
+
+  function clearProduct() {
+    currentProduct = null;
+    $("productCard").classList.add("hidden");
+  }
+  $("cancelBtn").addEventListener("click", () => {
+    clearProduct();
+    showStatus("Transaksi dibatalkan. Scan produk berikutnya.");
+  });
+
+  $("confirmBtn").addEventListener("click", async () => {
+    if (!currentProduct || !booth || busy) return;
+    busy = true;
+    $("confirmBtn").disabled = true;
+    showStatus("Menyimpan transaksi...");
+    const transactionId = (crypto.randomUUID ? crypto.randomUUID() :
+      "SD-" + Date.now() + "-" + Math.random().toString(16).slice(2));
+    try {
+      const result = await api({
+        action:"sell",
+        boothId:booth.boothId,
+        pin:boothPin,
+        barcode:currentProduct.barcode,
+        qty:String($("qty").value),
+        transactionId
+      });
+      if (!result.ok) throw new Error(result.message || "Transaksi gagal.");
+      showStatus(result.duplicate ? "Transaksi ini sudah tersimpan." :
+        "Berhasil! " + result.sale.productName + " · " + result.sale.qty +
+        " pcs · " + rupiah(result.sale.total), "success");
+      clearProduct();
+    } catch (e) {
+      showStatus(e.message + " Jangan ulangi transaksi sebelum mengecek Google Sheets.", "error");
+    } finally {
+      busy = false;
+      $("confirmBtn").disabled = false;
+    }
+  });
+
+  $("startBtn").addEventListener("click", startScanner);
+  $("stopBtn").addEventListener("click", stopScanner);
+  loadBooths();
+</script>
+</body>
+</html>
